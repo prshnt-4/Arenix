@@ -16,7 +16,11 @@ AI assistance was used for:
 - Repository organization
 - Cargo configuration
 - Initial CMake configuration
-
+- C-compatible Rust structure definitions
+- Identity API development assistance
+- C-Rust FFI smoke test development
+- ABI size, alignment and field offset verification
+- Compiler and linker error debugging
 
 
 
