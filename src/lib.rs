@@ -1,4 +1,6 @@
 mod chunk;
+mod region;
+
 use std::ffi::c_char;
 
 #[repr(C)]
