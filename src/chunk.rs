@@ -42,6 +42,21 @@ impl Chunk {
         Some(offset)
     }
 
+    pub(crate) fn allocation_end(&self, size: usize, align: usize) -> Option<usize> {
+        let start = Self::aligned_offset(self.cursor, align)?;
+        let end = start.checked_add(size)?;
+
+        if end > self.capacity {
+            return None;
+        }
+
+        Some(end)
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
     pub(crate) fn try_alloc(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
         let start = Self::aligned_offset(self.cursor, align)?;
         let end = start.checked_add(size)?;

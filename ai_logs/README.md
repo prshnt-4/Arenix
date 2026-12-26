@@ -57,3 +57,14 @@ Verification:
 - Region constructor unit test development.
 - Eight region constructor tests passed.
 - Official conformance and sanitizer testing remain pending.
+
+
+### 27 December 2026 — Region-Level Allocation
+
+- Implemented allocation planning and cursor access.
+- Implemented single-chunk region-level allocation.
+- Added maximum capacity validation.
+- Implemented requested, used and peak memory statistics.
+- Used AI assistance for debugging Rust E0308 errors.
+- All 45 internal debug-mode tests passed.
+- Chunk growth, official conformance and sanitizer testing remain pending.
