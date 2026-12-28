@@ -57,6 +57,18 @@ impl Chunk {
         self.cursor
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn remaining_capacity(&self) -> usize {
+        self.capacity - self.cursor
+    }
+
+    pub(crate) fn base_ptr(&self) -> NonNull<u8> {
+        self.base
+    }
+
     pub(crate) fn try_alloc(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
         let start = Self::aligned_offset(self.cursor, align)?;
         let end = start.checked_add(size)?;
@@ -77,6 +89,7 @@ impl Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        // SAFETY: The chunk owns this allocation and retains its original layout.
         unsafe {
             dealloc(self.base.as_ptr(), self.layout);
         }
@@ -293,5 +306,35 @@ mod test {
 
             assert_eq!(ptr.as_ptr().addr() % align, 0);
         }
+    }
+
+    #[test]
+    fn remaining_capacity_after_allocation() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        assert_eq!(chunk.remaining_capacity(), 64);
+
+        chunk.try_alloc(48, 1).unwrap();
+
+        assert_eq!(chunk.remaining_capacity(), 16);
+    }
+
+    #[test]
+    fn remaining_capacity_after_padding() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        chunk.try_alloc(13, 1).unwrap();
+        chunk.try_alloc(8, 8).unwrap();
+
+        assert_eq!(chunk.remaining_capacity(), 40);
+    }
+
+    #[test]
+    fn remaining_capacity_full_chunk() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        chunk.try_alloc(64, 1).unwrap();
+
+        assert_eq!(chunk.remaining_capacity(), 0);
     }
 }
