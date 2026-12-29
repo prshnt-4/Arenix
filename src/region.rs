@@ -129,7 +129,21 @@ impl RaRegion {
 
         let new_reserved = self.bytes_reserved.checked_add(additional_reserved)?;
 
-        todo!()
+        if required_capacity > old_vector_capacity {
+            replacement.append(&mut self.chunks);
+            self.chunks = replacement;
+        }
+
+        self.chunks.push(new_chunk);
+        self.active_chunk = self.chunks.len() - 1;
+
+        self.bytes_requested = new_requested;
+        self.bytes_used = new_used;
+        self.bytes_reserved = new_reserved;
+        self.peak_bytes_used = new_peak;
+        self.slow_path_count = new_slow_path_count;
+
+        Some(ptr)
     }
 
     fn validate_request(size: usize, align: usize) -> bool {
@@ -151,7 +165,13 @@ impl RaRegion {
             return self.chunks.first().map(Chunk::base_ptr);
         }
 
-        self.try_alloc_fast(size, align)
+        let chunk = self.chunks.get(self.active_chunk)?;
+
+        if chunk.allocation_end(size, align).is_some() {
+            self.try_alloc_fast(size, align)
+        } else {
+            self.try_alloc_slow(size, align)
+        }
     }
 
     fn try_alloc_fast(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
@@ -500,5 +520,263 @@ mod tests {
         assert_eq!(region.chunks.len(), 1);
         assert_eq!(region.active_chunk, 0);
         assert_eq!(region.slow_path_count, 0);
+    }
+
+    #[test]
+    fn dynamic_chunk_growth() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(48, 1).unwrap();
+        region.try_alloc(32, 1).unwrap();
+
+        assert_eq!(region.chunks.len(), 2);
+        assert_eq!(region.active_chunk, 1);
+        assert_eq!(region.chunks[1].capacity(), 128);
+        assert_eq!(region.chunks[1].cursor(), 32);
+        assert_eq!(region.slow_path_count, 1);
+    }
+
+    #[test]
+    fn dynamic_growth_statistics() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(48, 1).unwrap();
+        region.try_alloc(32, 1).unwrap();
+
+        assert_eq!(region.bytes_requested, 80);
+        assert_eq!(region.bytes_used, 96);
+        assert_eq!(region.peak_bytes_used, 96);
+        assert_eq!(region.slow_path_count, 1);
+    }
+
+    #[test]
+    fn dynamic_large_allocation() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let ptr = region.try_alloc(4096, 4096).unwrap();
+
+        assert_eq!(ptr.as_ptr().addr() % 4096, 0);
+        assert_eq!(region.chunks.len(), 2);
+        assert_eq!(region.chunks[1].capacity(), 4096);
+        assert_eq!(region.bytes_requested, 4096);
+        assert_eq!(region.bytes_used, 4160);
+        assert_eq!(region.slow_path_count, 1);
+    }
+
+    #[test]
+    fn dynamic_multiple_chunks() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+
+        assert_eq!(region.chunks.len(), 4);
+        assert_eq!(region.active_chunk, 3);
+        assert_eq!(region.bytes_requested, 960);
+        assert_eq!(region.bytes_used, 960);
+        assert_eq!(region.slow_path_count, 3);
+    }
+
+    #[test]
+    fn dynamic_reserved_memory() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        let chunk_memory: usize = region.chunks.iter().map(|chunk| chunk.capacity()).sum();
+
+        let metadata_memory = region.chunks.capacity() * std::mem::size_of::<Chunk>();
+
+        let expected_reserved = chunk_memory + metadata_memory + std::mem::size_of::<RaRegion>();
+
+        assert_eq!(region.bytes_reserved, expected_reserved as u64);
+    }
+
+    #[test]
+    fn dynamic_growth_capacity_rejection() {
+        let mut region = RaRegion::new(64, 80).unwrap();
+
+        region.try_alloc(48, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+        let vector_capacity = region.chunks.capacity();
+
+        assert!(region.try_alloc(32, 1).is_none());
+
+        assert_eq!(region.chunks.len(), 1);
+        assert_eq!(region.chunks.capacity(), vector_capacity);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.bytes_requested, 48);
+        assert_eq!(region.bytes_used, 48);
+        assert_eq!(region.peak_bytes_used, 48);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks[0].cursor(), 48);
+        assert_eq!(region.slow_path_count, 0);
+    }
+
+    #[test]
+    fn dynamic_growth_preserves_memory() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let first = region.try_alloc(64, 1).unwrap();
+
+        // SAFETY: The allocation contains 64 writable bytes.
+        unsafe {
+            first.as_ptr().write_bytes(42, 64);
+        }
+
+        let second = region.try_alloc(128, 1).unwrap();
+
+        // SAFETY: Both allocations remain live and all read bytes are initialized.
+        unsafe {
+            second.as_ptr().write_bytes(99, 128);
+
+            for i in 0..64 {
+                assert_eq!(first.as_ptr().add(i).read(), 42);
+            }
+
+            for i in 0..128 {
+                assert_eq!(second.as_ptr().add(i).read(), 99);
+            }
+        }
+
+        assert_eq!(region.chunks.len(), 2);
+    }
+
+    #[test]
+    fn chunk_pointer_stability() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let first = region.try_alloc(64, 1).unwrap();
+        let original_address = first.as_ptr().addr();
+
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+
+        let current_address = region.chunks[0].base_ptr().as_ptr().addr();
+
+        assert_eq!(original_address, current_address);
+        assert_eq!(region.chunks.len(), 4);
+    }
+
+    #[test]
+    fn multiple_chunks_preserve_memory() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let mut allocations = Vec::new();
+
+        for i in 0..8 {
+            let size = 64usize << i;
+            let value = (i + 1) as u8;
+
+            let ptr = region.try_alloc(size, 1).unwrap();
+
+            // SAFETY: The returned allocation contains size writable bytes.
+            unsafe {
+                ptr.as_ptr().write_bytes(value, size);
+            }
+
+            allocations.push((ptr, size, value));
+        }
+
+        for (ptr, size, value) in allocations {
+            // SAFETY: All allocations remain live and initialized.
+            unsafe {
+                for i in 0..size {
+                    assert_eq!(ptr.as_ptr().add(i).read(), value);
+                }
+            }
+        }
+
+        assert_eq!(region.chunks.len(), 8);
+        assert_eq!(region.slow_path_count, 7);
+    }
+
+    #[test]
+    fn slow_path_requested_overflow() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+
+        region.bytes_requested = u64::MAX;
+
+        let reserved = region.bytes_reserved;
+
+        assert!(region.try_alloc(128, 1).is_none());
+
+        assert_eq!(region.bytes_requested, u64::MAX);
+        assert_eq!(region.bytes_used, 64);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.peak_bytes_used, 64);
+        assert_eq!(region.chunks.len(), 1);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks[0].cursor(), 64);
+    }
+
+    #[test]
+    fn slow_path_used_overflow() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+
+        region.bytes_used = u64::MAX;
+        region.peak_bytes_used = u64::MAX;
+
+        let reserved = region.bytes_reserved;
+
+        assert!(region.try_alloc(128, 1).is_none());
+
+        assert_eq!(region.bytes_used, u64::MAX);
+        assert_eq!(region.peak_bytes_used, u64::MAX);
+        assert_eq!(region.bytes_requested, 64);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks.len(), 1);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks[0].cursor(), 64);
+    }
+
+    #[test]
+    fn slow_path_reserved_overflow() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+
+        region.bytes_reserved = u64::MAX;
+
+        let vector_capacity = region.chunks.capacity();
+
+        assert!(region.try_alloc(128, 1).is_none());
+
+        assert_eq!(region.bytes_reserved, u64::MAX);
+        assert_eq!(region.bytes_requested, 64);
+        assert_eq!(region.bytes_used, 64);
+        assert_eq!(region.peak_bytes_used, 64);
+        assert_eq!(region.chunks.len(), 1);
+        assert_eq!(region.chunks.capacity(), vector_capacity);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks[0].cursor(), 64);
+        assert_eq!(region.slow_path_count, 0);
+    }
+
+    #[test]
+    fn allocation_after_failed_growth() {
+        let mut region = RaRegion::new(64, 96).unwrap();
+
+        region.try_alloc(48, 1).unwrap();
+
+        assert!(region.try_alloc(64, 1).is_none());
+
+        assert!(region.try_alloc(16, 1).is_some());
+        assert!(region.try_alloc(32, 1).is_some());
+
+        assert_eq!(region.bytes_requested, 96);
+        assert_eq!(region.bytes_used, 96);
+        assert_eq!(region.peak_bytes_used, 96);
+        assert_eq!(region.chunks.len(), 2);
+        assert_eq!(region.active_chunk, 1);
     }
 }
