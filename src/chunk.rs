@@ -57,6 +57,10 @@ impl Chunk {
         self.cursor
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -336,5 +340,43 @@ mod test {
         chunk.try_alloc(64, 1).unwrap();
 
         assert_eq!(chunk.remaining_capacity(), 0);
+    }
+
+    #[test]
+    fn chunk_cursor_reset() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        chunk.try_alloc(32, 1).unwrap();
+        chunk.reset();
+
+        assert_eq!(chunk.cursor(), 0);
+        assert_eq!(chunk.remaining_capacity(), 64);
+    }
+
+    #[test]
+    fn chunk_reset_preserves_address() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        let address = chunk.base_ptr().as_ptr().addr();
+
+        chunk.try_alloc(32, 1).unwrap();
+        chunk.reset();
+
+        assert_eq!(chunk.base_ptr().as_ptr().addr(), address);
+        assert_eq!(chunk.capacity(), 64);
+    }
+
+    #[test]
+    fn chunk_allocation_after_reset() {
+        let mut chunk = Chunk::new(64).unwrap();
+
+        let first = chunk.try_alloc(64, 1).unwrap();
+
+        chunk.reset();
+
+        let second = chunk.try_alloc(64, 1).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(chunk.cursor(), 64);
     }
 }

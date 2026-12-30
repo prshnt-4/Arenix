@@ -66,6 +66,13 @@ impl RaRegion {
         doubled.max(requested).max(1)
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.active_chunk = 0;
+        self.chunks[0].reset();
+        self.bytes_requested = 0;
+        self.bytes_used = 0;
+    }
+
     fn growth_used(&self, size: usize) -> Option<u64> {
         let chunk = self.chunks.get(self.active_chunk)?;
         let tail = u64::try_from(chunk.remaining_capacity()).ok()?;
@@ -85,7 +92,54 @@ impl RaRegion {
         Some(new_used)
     }
 
+    fn find_spare_chunk(&self, size: usize) -> Option<usize> {
+        let start = self.active_chunk.checked_add(1)?;
+
+        (start..self.chunks.len()).find(|&index| self.chunks[index].capacity() >= size)
+    }
+
+    fn try_reuse_spare(&mut self, index: usize, size: usize, align: usize) -> Option<NonNull<u8>> {
+        if !Self::validate_request(size, align) {
+            return None;
+        }
+
+        let next_active = self.active_chunk.checked_add(1)?;
+
+        if index < next_active {
+            return None;
+        }
+
+        let chunk = self.chunks.get(index)?;
+
+        if chunk.capacity() < size {
+            return None;
+        }
+
+        let new_used = self.growth_used(size)?;
+        let requested = u64::try_from(size).ok()?;
+        let new_requested = self.bytes_requested.checked_add(requested)?;
+        let new_peak = self.peak_bytes_used.max(new_used);
+        let new_slow_path_count = self.slow_path_count.checked_add(1)?;
+
+        self.chunks[index].reset();
+
+        let ptr = self.chunks[index].try_alloc(size, align)?;
+
+        self.chunks.swap(index, next_active);
+
+        self.active_chunk = next_active;
+        self.bytes_requested = new_requested;
+        self.bytes_used = new_used;
+        self.peak_bytes_used = new_peak;
+        self.slow_path_count = new_slow_path_count;
+
+        Some(ptr)
+    }
+
     fn try_alloc_slow(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
+        if let Some(index) = self.find_spare_chunk(size) {
+            return self.try_reuse_spare(index, size, align);
+        }
         let new_used = self.growth_used(size)?;
 
         let current_capacity = self.chunks.get(self.active_chunk)?.capacity();
@@ -134,8 +188,14 @@ impl RaRegion {
             self.chunks = replacement;
         }
 
+        let next_active = self.active_chunk + 1;
+
         self.chunks.push(new_chunk);
-        self.active_chunk = self.chunks.len() - 1;
+
+        let new_index = self.chunks.len() - 1;
+        self.chunks.swap(next_active, new_index);
+
+        self.active_chunk = next_active;
 
         self.bytes_requested = new_requested;
         self.bytes_used = new_used;
@@ -778,5 +838,464 @@ mod tests {
         assert_eq!(region.peak_bytes_used, 96);
         assert_eq!(region.chunks.len(), 2);
         assert_eq!(region.active_chunk, 1);
+    }
+
+    #[test]
+    fn region_basic_reset() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(32, 1).unwrap();
+        region.reset();
+
+        assert_eq!(region.bytes_requested, 0);
+        assert_eq!(region.bytes_used, 0);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks[0].cursor(), 0);
+    }
+
+    #[test]
+    fn region_reset_preserves_peak() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(48, 1).unwrap();
+        region.reset();
+
+        assert_eq!(region.peak_bytes_used, 48);
+
+        region.try_alloc(16, 1).unwrap();
+
+        assert_eq!(region.peak_bytes_used, 48);
+        assert_eq!(region.bytes_used, 16);
+    }
+
+    #[test]
+    fn region_multiple_chunk_reset() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        region.reset();
+
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.bytes_requested, 0);
+        assert_eq!(region.bytes_used, 0);
+        assert_eq!(region.peak_bytes_used, 448);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks.len(), 3);
+        assert_eq!(region.slow_path_count, 2);
+        assert_eq!(region.chunks[0].cursor(), 0);
+    }
+
+    #[test]
+    fn region_allocation_after_reset() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let first = region.try_alloc(64, 1).unwrap();
+
+        region.reset();
+
+        let second = region.try_alloc(64, 1).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(region.bytes_requested, 64);
+        assert_eq!(region.bytes_used, 64);
+        assert_eq!(region.chunks.len(), 1);
+    }
+
+    #[test]
+    fn region_repeated_reset() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        for _ in 0..1000 {
+            region.try_alloc(64, 1).unwrap();
+            region.reset();
+        }
+
+        assert_eq!(region.bytes_requested, 0);
+        assert_eq!(region.bytes_used, 0);
+        assert_eq!(region.peak_bytes_used, 64);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks.len(), 1);
+        assert_eq!(region.slow_path_count, 0);
+    }
+
+    #[test]
+    fn no_spare_chunks() {
+        let region = RaRegion::new(64, 0).unwrap();
+
+        assert_eq!(region.find_spare_chunk(32), None);
+    }
+    #[test]
+    fn find_spare_after_reset() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+
+        assert_eq!(region.find_spare_chunk(100), Some(1));
+    }
+
+    #[test]
+    fn skip_small_spare_chunks() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        assert_eq!(region.find_spare_chunk(200), Some(2));
+    }
+
+    #[test]
+    fn no_suitable_spare_chunk() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+
+        assert_eq!(region.find_spare_chunk(256), None);
+    }
+
+    #[test]
+    fn spare_chunk_exact_capacity() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+
+        assert_eq!(region.find_spare_chunk(128), Some(1));
+    }
+
+    #[test]
+    fn spare_search_ignores_active_chunks() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        assert_eq!(region.active_chunk, 2);
+        assert_eq!(region.find_spare_chunk(32), None);
+    }
+
+    #[test]
+    fn basic_spare_chunk_reuse() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        let first = region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        let second = region.try_alloc(128, 1).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(region.chunks.len(), 2);
+        assert_eq!(region.active_chunk, 1);
+    }
+
+    #[test]
+    fn spare_reuse_preserves_reserved() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks.len(), 2);
+    }
+
+    #[test]
+    fn spare_reuse_statistics() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(48, 1).unwrap();
+        region.try_alloc(32, 1).unwrap();
+
+        assert_eq!(region.bytes_requested, 80);
+        assert_eq!(region.bytes_used, 96);
+        assert_eq!(region.peak_bytes_used, 192);
+        assert_eq!(region.slow_path_count, 2);
+    }
+
+    #[test]
+    fn reuse_larger_spare_chunk() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        let large = region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        let reused = region.try_alloc(200, 1).unwrap();
+
+        assert_eq!(large, reused);
+        assert_eq!(region.active_chunk, 1);
+        assert_eq!(region.chunks[1].capacity(), 256);
+        assert_eq!(region.chunks[2].capacity(), 128);
+        assert_eq!(region.chunks.len(), 3);
+    }
+
+    #[test]
+    fn spare_reuse_alignment() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(4096, 4096).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        let ptr = region.try_alloc(4096, 4096).unwrap();
+
+        assert_eq!(ptr.as_ptr().addr() % 4096, 0);
+        assert_eq!(region.chunks.len(), 2);
+    }
+
+    #[test]
+    fn repeated_multi_chunk_reuse() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        for _ in 0..1000 {
+            region.reset();
+
+            region.try_alloc(64, 1).unwrap();
+            region.try_alloc(128, 1).unwrap();
+            region.try_alloc(256, 1).unwrap();
+        }
+
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.chunks.len(), 3);
+        assert_eq!(region.bytes_requested, 448);
+        assert_eq!(region.bytes_used, 448);
+        assert_eq!(region.peak_bytes_used, 448);
+        assert_eq!(region.slow_path_count, 2002);
+    }
+
+    #[test]
+    fn new_chunk_preserves_spare_ordering() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+
+        assert_eq!(region.active_chunk, 1);
+        assert_eq!(region.chunks.len(), 4);
+        assert_eq!(region.chunks[1].capacity(), 512);
+        assert_eq!(region.chunks[2].capacity(), 256);
+        assert_eq!(region.chunks[3].capacity(), 128);
+    }
+
+    #[test]
+    fn reuse_spare_after_new_chunk_growth() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        let original = region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+        let reused = region.try_alloc(200, 1).unwrap();
+
+        assert_eq!(original, reused);
+        assert_eq!(region.active_chunk, 2);
+        assert_eq!(region.chunks.len(), 4);
+        assert_eq!(region.bytes_reserved, reserved);
+    }
+
+    #[test]
+    fn mixed_growth_reuse_statistics() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+        region.try_alloc(200, 1).unwrap();
+
+        assert_eq!(region.bytes_requested, 776);
+        assert_eq!(region.bytes_used, 776);
+        assert_eq!(region.peak_bytes_used, 776);
+        assert_eq!(region.slow_path_count, 4);
+        assert_eq!(region.active_chunk, 2);
+    }
+
+    #[test]
+    fn repeated_mixed_chunk_reuse() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+        region.try_alloc(256, 1).unwrap();
+
+        region.reset();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(512, 1).unwrap();
+        region.try_alloc(200, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        for _ in 0..1000 {
+            region.reset();
+
+            region.try_alloc(64, 1).unwrap();
+            region.try_alloc(512, 1).unwrap();
+            region.try_alloc(200, 1).unwrap();
+        }
+
+        assert_eq!(region.chunks.len(), 4);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.bytes_requested, 776);
+        assert_eq!(region.bytes_used, 776);
+    }
+
+    #[test]
+    fn spare_reuse_capacity_rejection() {
+        let mut region = RaRegion::new(64, 192).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+        region.try_alloc(48, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        assert!(region.try_alloc(129, 1).is_none());
+
+        assert_eq!(region.bytes_requested, 48);
+        assert_eq!(region.bytes_used, 48);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks.len(), 2);
+        assert_eq!(region.chunks[0].cursor(), 48);
+    }
+
+    #[test]
+    fn spare_reuse_requested_overflow() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+        region.try_alloc(64, 1).unwrap();
+
+        region.bytes_requested = u64::MAX;
+
+        let reserved = region.bytes_reserved;
+        let cursor = region.chunks[1].cursor();
+
+        assert!(region.try_alloc(32, 1).is_none());
+
+        assert_eq!(region.bytes_requested, u64::MAX);
+        assert_eq!(region.bytes_used, 64);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.chunks[1].cursor(), cursor);
+        assert_eq!(region.chunks.len(), 2);
+    }
+
+    #[test]
+    fn spare_reuse_invalid_index() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(32, 1).unwrap();
+
+        assert!(region.try_reuse_spare(10, 16, 1).is_none());
+
+        assert_eq!(region.active_chunk, 0);
+        assert_eq!(region.bytes_requested, 32);
+        assert_eq!(region.bytes_used, 32);
+        assert_eq!(region.chunks.len(), 1);
+    }
+
+    #[test]
+    fn prevent_active_chunk_reuse() {
+        let mut region = RaRegion::new(64, 0).unwrap();
+
+        region.try_alloc(32, 1).unwrap();
+
+        assert!(region.try_reuse_spare(0, 16, 1).is_none());
+
+        assert_eq!(region.chunks[0].cursor(), 32);
+        assert_eq!(region.bytes_requested, 32);
+        assert_eq!(region.bytes_used, 32);
+        assert_eq!(region.active_chunk, 0);
+    }
+
+    #[test]
+    fn allocation_after_failed_spare_reuse() {
+        let mut region = RaRegion::new(64, 192).unwrap();
+
+        region.try_alloc(64, 1).unwrap();
+        let original = region.try_alloc(128, 1).unwrap();
+
+        region.reset();
+        region.try_alloc(64, 1).unwrap();
+
+        let reserved = region.bytes_reserved;
+
+        assert!(region.try_alloc(129, 1).is_none());
+
+        let reused = region.try_alloc(128, 1).unwrap();
+
+        assert_eq!(original, reused);
+        assert_eq!(region.bytes_requested, 192);
+        assert_eq!(region.bytes_used, 192);
+        assert_eq!(region.bytes_reserved, reserved);
+        assert_eq!(region.active_chunk, 1);
+        assert_eq!(region.chunks.len(), 2);
     }
 }
