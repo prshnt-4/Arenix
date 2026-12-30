@@ -106,3 +106,36 @@ pub unsafe extern "C" fn ra_destroy(r: *mut c_void) {
         dealloc(ptr.cast::<u8>(), Layout::new::<RaRegion>());
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ra_alloc(r: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    if r.is_null() {
+        return null_mut();
+    }
+
+    let region = unsafe { &mut *r.cast::<RaRegion>() };
+
+    match region.try_alloc(size, align) {
+        Some(ptr) => ptr.as_ptr().cast::<c_void>(),
+        None => null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ra_alloc_ex(r: *mut c_void, req: *const RaRequest) -> *mut c_void {
+    if r.is_null() || req.is_null() {
+        return null_mut();
+    }
+
+    let req = unsafe { &*req };
+
+    let Ok(size) = usize::try_from(req.size) else {
+        return null_mut();
+    };
+
+    let Ok(align) = usize::try_from(req.align) else {
+        return null_mut();
+    };
+
+    unsafe { ra_alloc(r, size, align) }
+}
