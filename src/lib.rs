@@ -139,3 +139,18 @@ pub unsafe extern "C" fn ra_alloc_ex(r: *mut c_void, req: *const RaRequest) -> *
 
     unsafe { ra_alloc(r, size, align) }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ra_get_stats(r: *const c_void, out: *mut RaStats) {
+    if r.is_null() || out.is_null() {
+        return;
+    }
+
+    let region = unsafe { &*r.cast::<RaRegion>() };
+
+    let stats = region.get_stats();
+
+    unsafe {
+        out.write(stats);
+    }
+}

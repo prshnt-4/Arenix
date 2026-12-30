@@ -1,3 +1,4 @@
+use crate::RaStats;
 use crate::chunk::Chunk;
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -71,6 +72,18 @@ impl RaRegion {
         self.chunks[0].reset();
         self.bytes_requested = 0;
         self.bytes_used = 0;
+    }
+
+    pub(crate) fn get_stats(&self) -> RaStats {
+        RaStats {
+            bytes_requested: self.bytes_requested,
+            bytes_used: self.bytes_used,
+            bytes_reserved: self.bytes_reserved,
+            peak_bytes_used: self.peak_bytes_used,
+            slow_path_count: self.slow_path_count,
+            chunk_count: self.chunks.len() as u64,
+            reserved: [0; 2],
+        }
     }
 
     fn growth_used(&self, size: usize) -> Option<u64> {
