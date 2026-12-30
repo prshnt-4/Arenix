@@ -1,7 +1,10 @@
 mod chunk;
 mod region;
 
-use std::ffi::c_char;
+use region::RaRegion;
+use std::alloc::{Layout, alloc, dealloc};
+use std::ffi::{c_char, c_void};
+use std::ptr::null_mut;
 
 #[repr(C)]
 pub struct RaConfig {
@@ -51,4 +54,55 @@ pub extern "C" fn ra_api_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ra_capabilities() -> u32 {
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ra_create(cfg: *const RaConfig) -> *mut c_void {
+    let (capacity, max_capacity) = if cfg.is_null() {
+        (0, 0)
+    } else {
+        let cfg = unsafe { &*cfg };
+
+        let Ok(capacity) = usize::try_from(cfg.capacity) else {
+            return null_mut();
+        };
+
+        let Ok(max_capacity) = usize::try_from(cfg.max_capacity) else {
+            return null_mut();
+        };
+
+        (capacity, max_capacity)
+    };
+
+    let Some(region) = RaRegion::new(capacity, max_capacity) else {
+        return null_mut();
+    };
+
+    let layout = Layout::new::<RaRegion>();
+
+    let ptr = unsafe { alloc(layout) }.cast::<RaRegion>();
+
+    if ptr.is_null() {
+        return null_mut();
+    }
+
+    unsafe {
+        ptr.write(region);
+    }
+
+    ptr.cast::<c_void>()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ra_destroy(r: *mut c_void) {
+    if r.is_null() {
+        return;
+    }
+
+    let ptr = r.cast::<RaRegion>();
+
+    unsafe {
+        ptr.drop_in_place();
+        dealloc(ptr.cast::<u8>(), Layout::new::<RaRegion>());
+    }
 }
